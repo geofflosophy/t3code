@@ -25,6 +25,7 @@ import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
 import { ThreadRepositorySections } from "./ThreadRepositorySections";
 import { ThreadServersPanel } from "./ThreadServersPanel";
+import { ThreadDocumentsPanel } from "./ThreadDocumentsPanel";
 import {
   ThreadDetailsContext,
   ThreadDetailsUsage,
@@ -320,6 +321,14 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 threadId={props.threadId}
                 showLineage={visible.lineage}
                 showSideChats={visible.sideChats}
+              />
+            ) : null,
+          documents:
+            density === "full" && !props.draftId && visible.documents ? (
+              <ThreadDocumentsPanel
+                environmentId={props.environmentId}
+                threadId={props.threadId}
+                workspaceRoot={props.gitCwd}
               />
             ) : null,
           tasks:
