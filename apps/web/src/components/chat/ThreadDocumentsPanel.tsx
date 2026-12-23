@@ -48,16 +48,19 @@ import {
 } from "../ui/anchoredCopyToast";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { Input } from "../ui/input";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./threadDetailsPanelStyles";
 import {
   buildDocumentItems,
+  DOCUMENT_CATEGORIES,
   filterDocumentItems,
   threadDocumentsRevision,
   serverPinnedFiles,
   serverReviewedAt,
+  type DocumentCategory,
   type DocumentItem,
 } from "./threadDocuments.logic";
 
@@ -148,6 +151,7 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
   );
   const pinSensors = useSensors(useSensor(SidebarPointerSensor, PIN_SENSOR_OPTIONS));
   const [filter, setFilter] = useState("");
+  const [category, setCategory] = useState<DocumentCategory | null>(null);
   const [reviewedOpen, setReviewedOpen] = useState(false);
   const [pendingOpen, setPendingOpen] = useState(true);
   const fileMenu = useFileContextMenu(props.environmentId);
@@ -160,13 +164,14 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
   });
   if (!supported || items.length === 0) return null;
 
-  const visible = filterDocumentItems(items, filter);
+  const visible = filterDocumentItems(items, filter, category);
   const pinnedItems = visible.filter((item) => item.pinnedAt !== null);
   const pending = visible.filter((item) => item.pinnedAt === null && !item.reviewed);
   const reviewed = visible.filter((item) => item.pinnedAt === null && item.reviewed);
-  const pendingCount = items.filter((item) => item.pinnedAt === null && !item.reviewed).length;
+  const filtering = filter.trim() !== "" || category !== null;
   // Pinned files that wait for review count for Mark all reviewed, not for the Needs review list.
   const pinnedToReview = pinnedItems.filter((item) => !item.reviewed);
+  const waitingCount = pending.length + pinnedToReview.length;
 
   const open = (item: DocumentItem) => {
     const rightPanel = useRightPanelStore.getState();
@@ -282,7 +287,7 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
     );
   };
   // Dragging reorders the whole pinned group; a filtered view hides some of it.
-  const pinSortable = canReview && filter.trim() === "" && pinnedItems.length > 1;
+  const pinSortable = canReview && !filtering && pinnedItems.length > 1;
 
   return (
     <ThreadDetailsSection
@@ -290,7 +295,7 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
       title={gt({ context: "thread details section: files the agents changed" })`Documents`}
       data-thread-documents-panel
       actions={
-        canReview && pendingCount + pinnedToReview.length > 0 ? (
+        canReview && waitingCount > 0 ? (
           <ThreadDetailsControl
             part="meta"
             size="xs"
@@ -309,6 +314,11 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
       }
     >
       <div>
+        <DocumentCategoryChips
+          category={category}
+          onChange={setCategory}
+          available={new Set(items.map((item) => item.category))}
+        />
         {items.length > FILTER_THRESHOLD ? (
           <div className="px-2.5 pb-1">
             <Input
@@ -341,10 +351,17 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
             <div aria-hidden className="mx-2.5 my-1 h-px bg-sidebar-foreground/25" />
           </>
         ) : null}
-        {pendingCount === 0 && pinnedToReview.length === 0 ? (
+        {visible.length === 0 ? (
           <p className="px-2.5 py-1.5 text-2xs text-muted-foreground">
-            <T>Nothing waiting for review.</T>
+            <T>No files match.</T>
           </p>
+        ) : waitingCount === 0 ? (
+          // A filter can hide files that wait, and then there is nothing true to say here.
+          !filtering || items.every((item) => item.reviewed) ? (
+            <p className="px-2.5 py-1.5 text-2xs text-muted-foreground">
+              <T>Nothing waiting for review.</T>
+            </p>
+          ) : null
         ) : (
           <>
             <CollapsibleSectionHeader
@@ -392,6 +409,56 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
         ) : null}
       </div>
     </ThreadDetailsSection>
+  );
+}
+
+/** Single-select type chips. All is the way back; the pressed chip stays pressed. */
+function DocumentCategoryChips(props: {
+  readonly category: DocumentCategory | null;
+  readonly onChange: (category: DocumentCategory | null) => void;
+  /** Categories that have at least one file. */
+  readonly available: ReadonlySet<DocumentCategory>;
+}) {
+  const gt = useGT();
+  const labels: Record<DocumentCategory, string> = {
+    image: gt({ context: "file type filter: pictures" })`Images`,
+    video: gt({ context: "file type filter: video files" })`Video`,
+    document: gt({ context: "file type filter: Word and text documents" })`Documents`,
+    slides: gt({ context: "file type filter: presentation slides" })`Slides`,
+    sheet: gt({ context: "file type filter: spreadsheets and tables" })`Sheets`,
+    pdf: gt({ context: "file type filter: PDF files" })`PDF`,
+    web: gt({ context: "file type filter: web pages (HTML)" })`Web`,
+    markdown: gt({ context: "file type filter: Markdown files" })`Markdown`,
+    other: gt({ context: "file type filter: every other kind of file" })`Other`,
+  };
+  return (
+    <div className="px-2.5 pb-1">
+      <ToggleGroup
+        aria-label={gt`Filter by type`}
+        variant="default"
+        size="xs"
+        className="w-full flex-wrap"
+        value={[props.category ?? "all"]}
+        onValueChange={(next) => {
+          const value = next[0];
+          if (value === "all") props.onChange(null);
+          else if (DOCUMENT_CATEGORIES.some((entry) => entry === value)) {
+            props.onChange(value as DocumentCategory);
+          }
+        }}
+      >
+        <Toggle value="all">{gt({ context: "file type filter: every file" })`All`}</Toggle>
+        {DOCUMENT_CATEGORIES.map((entry) => (
+          <Toggle
+            key={entry}
+            value={entry}
+            disabled={!props.available.has(entry) && props.category !== entry}
+          >
+            {labels[entry]}
+          </Toggle>
+        ))}
+      </ToggleGroup>
+    </div>
   );
 }
 

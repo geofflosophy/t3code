@@ -1,6 +1,6 @@
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 import type { OrchestrationV2ThreadChangedFile } from "@t3tools/contracts";
-import { mediaKindFromPath } from "@t3tools/shared/mediaPreview";
+import { mediaKindFromPath, mediaMimeTypeFromExtension } from "@t3tools/shared/mediaPreview";
 import * as DateTime from "effect/DateTime";
 import {
   fileBasename,
@@ -172,6 +172,41 @@ export function resolveDocumentPath(path: string, workspaceRoot: string | null):
   return `${workspaceRoot.replace(/[\\/]+$/, "")}${separator}${path.replace(/^(?:\.[\\/])+/, "")}`;
 }
 
+/** The type chips of the Documents section, in display order after All. */
+export const DOCUMENT_CATEGORIES = [
+  "image",
+  "video",
+  "document",
+  "slides",
+  "sheet",
+  "pdf",
+  "web",
+  "markdown",
+  "other",
+] as const;
+export type DocumentCategory = (typeof DOCUMENT_CATEGORIES)[number];
+
+const CATEGORY_BY_EXTENSION = new Map<string, DocumentCategory>([
+  ...["doc", "docx", "docm", "odt", "rtf", "txt"].map((e) => [e, "document"] as const),
+  ...["ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "odp"].map((e) => [e, "slides"] as const),
+  ...["xls", "xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"].map((e) => [e, "sheet"] as const),
+  ["pdf", "pdf"],
+  ["html", "web"],
+  ["htm", "web"],
+  ...["md", "markdown", "mdown", "mkd", "mdx"].map((e) => [e, "markdown"] as const),
+]);
+
+/** One category per file, from the literal last extension of its name; none or a dotfile is other. */
+export function documentCategory(name: string): DocumentCategory {
+  const base = name.split(/[\\/]/).at(-1) ?? "";
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0) return "other";
+  const extension = base.slice(dot);
+  const media = mediaMimeTypeFromExtension(extension);
+  if (media !== null) return media.startsWith("video/") ? "video" : "image";
+  return CATEGORY_BY_EXTENSION.get(extension.slice(1).toLowerCase()) ?? "other";
+}
+
 /** A file of the Documents section: changed by an agent, mentioned in a reply, or both. */
 export interface DocumentItem {
   /** What reviews and dedupe go by, see `documentKey`. */
@@ -183,6 +218,8 @@ export interface DocumentItem {
   readonly name: string;
   readonly folder: string;
   readonly kind: "image" | "video" | "audio" | null;
+  /** The type chip the file belongs under, from its extension. */
+  readonly category: DocumentCategory;
   readonly line: number | undefined;
   /** ISO time an agent last changed the file, when one did. */
   readonly changedAt: string | null;
@@ -278,6 +315,7 @@ export function buildDocumentItems(input: {
       name: fileBasename(draft.path),
       folder: folderHint(draft.path, cwd),
       kind: mediaKindFromPath(draft.path),
+      category: documentCategory(fileBasename(draft.path)),
       line: draft.line,
       changedAt: draft.changedAt,
       mentionedAt: draft.mentionedAt,
@@ -304,9 +342,17 @@ export function buildDocumentItems(input: {
   );
 }
 
-export function filterDocumentItems(items: ReadonlyArray<DocumentItem>, query: string) {
+/** Items matching the text and, unless `category` is null (All), the type. Order is untouched. */
+export function filterDocumentItems(
+  items: ReadonlyArray<DocumentItem>,
+  query: string,
+  category: DocumentCategory | null = null,
+) {
   const needle = query.trim().toLowerCase();
-  return needle === ""
-    ? items
-    : items.filter((item) => `${item.name} ${item.folder}`.toLowerCase().includes(needle));
+  if (needle === "" && category === null) return items;
+  return items.filter(
+    (item) =>
+      (category === null || item.category === category) &&
+      (needle === "" || `${item.name} ${item.folder}`.toLowerCase().includes(needle)),
+  );
 }

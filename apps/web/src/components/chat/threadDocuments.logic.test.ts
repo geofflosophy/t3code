@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildDocumentItems,
   collectMentions,
+  documentCategory,
   documentKey,
   filterDocumentItems,
   folderHint,
@@ -10,6 +11,7 @@ import {
   serverPinnedFiles,
   serverReviewedAt,
   threadDocumentsRevision,
+  type DocumentCategory,
   type DocumentMessage,
 } from "./threadDocuments.logic";
 
@@ -301,5 +303,85 @@ describe("serverPinnedFiles", () => {
       "/b.md": { pinnedAt: "2026-01-02T00:00:00.000Z", orderKey: "n" },
     });
     expect(serverPinnedFiles(undefined)).toEqual({});
+  });
+});
+
+describe("documentCategory", () => {
+  const table: ReadonlyArray<readonly [DocumentCategory, ReadonlyArray<string>]> = [
+    ["image", ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic"]],
+    ["video", ["mp4", "mov", "webm", "mkv", "m4v"]],
+    ["document", ["doc", "docx", "docm", "odt", "rtf", "txt"]],
+    ["slides", ["ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "odp"]],
+    ["sheet", ["xls", "xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"]],
+    ["pdf", ["pdf"]],
+    ["web", ["html", "htm"]],
+    ["markdown", ["md", "markdown", "mdown", "mkd", "mdx"]],
+    ["other", ["ts", "tsx", "json", "mp3", "wav", "zip", "xyz"]],
+  ];
+
+  it.each(table)("puts every %s extension under it, in any case", (category, extensions) => {
+    for (const extension of extensions) {
+      expect(documentCategory(`file.${extension}`), extension).toBe(category);
+      expect(documentCategory(`FILE.${extension.toUpperCase()}`), extension).toBe(category);
+    }
+  });
+
+  it("goes by the literal last extension of the basename", () => {
+    expect(documentCategory("a#b.PNG")).toBe("image");
+    expect(documentCategory("report.pdf.txt")).toBe("document");
+    expect(documentCategory("archive.tar.gz")).toBe("other");
+    expect(documentCategory("clip.mp4.zip")).toBe("other");
+    expect(documentCategory("README")).toBe("other");
+    expect(documentCategory(".pdf")).toBe("other");
+    expect(documentCategory(".env")).toBe("other");
+    expect(documentCategory("trailing.")).toBe("other");
+  });
+});
+
+describe("filterDocumentItems by type", () => {
+  const context = { cwd: "/work/project", homeDirectory: "/home/me" };
+  const at = (minute: number) => `2026-01-01T10:${String(minute).padStart(2, "0")}:00.000Z`;
+  const items = buildDocumentItems({
+    changedFiles: [
+      { path: "/work/project/deck.pptx", changedAt: at(1) },
+      { path: "/work/project/q1.xlsx", changedAt: at(2) },
+      { path: "/work/project/q2.csv", changedAt: at(3) },
+      { path: "/work/project/q3.csv", changedAt: at(4) },
+      { path: "/work/project/notes.txt", changedAt: at(5) },
+      { path: "/work/project/old.csv", changedAt: at(6) },
+    ],
+    messages: [],
+    context,
+    reviewedAt: { "/work/project/old.csv": at(30), "/work/project/deck.pptx": at(30) },
+    pinned: {
+      "/work/project/q3.csv": { pinnedAt: at(40), orderKey: "n" },
+      "/work/project/old.csv": { pinnedAt: at(41), orderKey: "g" },
+    },
+  });
+
+  it("keeps everything for All and combines with the text filter", () => {
+    expect(filterDocumentItems(items, "", null)).toBe(items);
+    expect(filterDocumentItems(items, "q", "sheet").map((item) => item.name)).toEqual(
+      filterDocumentItems(items, "q", null)
+        .filter((item) => item.category === "sheet")
+        .map((item) => item.name),
+    );
+    expect(filterDocumentItems(items, "q2", "sheet").map((item) => item.name)).toEqual(["q2.csv"]);
+    expect(filterDocumentItems(items, "deck", "sheet")).toEqual([]);
+  });
+
+  it("leaves pinned, needs-review and reviewed groups and their order intact", () => {
+    const sheets = filterDocumentItems(items, "", "sheet");
+    expect(sheets.map((item) => item.name)).toEqual(["old.csv", "q3.csv", "q2.csv", "q1.xlsx"]);
+    expect(sheets.filter((item) => item.pinnedAt !== null).map((item) => item.name)).toEqual([
+      "old.csv",
+      "q3.csv",
+    ]);
+    expect(
+      sheets.filter((item) => item.pinnedAt === null && !item.reviewed).map((item) => item.name),
+    ).toEqual(["q2.csv", "q1.xlsx"]);
+    expect(filterDocumentItems(items, "", "slides").filter((item) => item.reviewed)).toHaveLength(
+      1,
+    );
   });
 });
