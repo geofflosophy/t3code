@@ -593,6 +593,13 @@ export const sameThreadGroup = (
   b: ThreadGroup | null | undefined,
 ) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
 
+/** A pinned file: when it was pinned and where the user ordered it. */
+export const OrchestrationV2PinnedFile = Schema.Struct({
+  pinnedAt: Schema.DateTimeUtc,
+  orderKey: Schema.String,
+});
+export type OrchestrationV2PinnedFile = typeof OrchestrationV2PinnedFile.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -657,6 +664,10 @@ export const OrchestrationV2AppThread = Schema.Struct({
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** When the user last reviewed a file the thread's documents list, by normalized path, stamped by the server. Absent reads empty. */
+  reviewedFiles: Schema.optional(Schema.Record(Schema.String, Schema.DateTimeUtc)),
+  /** Files the user pinned in the thread's documents list, by normalized path. Absent reads empty. */
+  pinnedFiles: Schema.optional(Schema.Record(Schema.String, OrchestrationV2PinnedFile)),
   opens: Schema.optional(LenientThreadOpens),
   titleRegeneration: Schema.optional(
     Schema.NullOr(
@@ -707,6 +718,75 @@ export function applyOrchestrationV2ThreadVisit<Thread extends OrchestrationV2Ap
     lastVisitedAt: visit.lastVisitedAt,
     ...(visit.opens === undefined ? {} : { opens: visit.opens }),
   };
+}
+
+/** Most files one thread keeps review times for; the oldest are dropped first. */
+export const MAX_REVIEWED_FILES_PER_THREAD = 500;
+
+/**
+ * One change to a thread's reviewed files, not the whole map, so an event stays small however many
+ * files a thread keeps. The server stamps `at`, so devices with skewed clocks agree on order.
+ */
+export const OrchestrationV2ThreadReview = Schema.Struct({
+  /** `review` stamps every path at `at`; `unreview` drops its one path. */
+  action: Schema.Literals(["review", "unreview"]),
+  paths: Schema.Array(Schema.String).check(Schema.isMinLength(1)),
+  at: Schema.DateTimeUtc,
+});
+export type OrchestrationV2ThreadReview = typeof OrchestrationV2ThreadReview.Type;
+
+export function applyOrchestrationV2ThreadReview<Thread extends OrchestrationV2AppThread>(
+  thread: Thread,
+  review: OrchestrationV2ThreadReview,
+): Thread {
+  const current = thread.reviewedFiles ?? {};
+  if (review.action === "unreview") {
+    const next = { ...current };
+    for (const path of review.paths) delete next[path];
+    return { ...thread, reviewedFiles: next };
+  }
+  let next: Record<string, DateTime.Utc> = { ...current };
+  for (const path of review.paths) next[path] = review.at;
+  const overflow = Object.keys(next).length - MAX_REVIEWED_FILES_PER_THREAD;
+  if (overflow > 0) {
+    // The oldest marks go first; equal times keep the order the paths were reviewed in.
+    next = Object.fromEntries(
+      Object.entries(next)
+        .sort(([, a], [, b]) => DateTime.toEpochMillis(a) - DateTime.toEpochMillis(b))
+        .slice(overflow),
+    );
+  }
+  return { ...thread, reviewedFiles: next };
+}
+
+/** Most files one thread keeps pinned; pinning past it is rejected. */
+export const MAX_PINNED_FILES_PER_THREAD = 50;
+
+/**
+ * One change to a thread's pinned files, not the whole map. The server stamps `at`. `orderKey` is a
+ * fractional key (see `pinOrderKey`): a smaller key sorts higher. `unpin` carries none.
+ */
+export const OrchestrationV2ThreadFilePin = Schema.Struct({
+  action: Schema.Literals(["pin", "unpin", "reorder"]),
+  path: Schema.String,
+  at: Schema.DateTimeUtc,
+  orderKey: Schema.optional(Schema.String),
+});
+export type OrchestrationV2ThreadFilePin = typeof OrchestrationV2ThreadFilePin.Type;
+
+export function applyOrchestrationV2ThreadFilePin<Thread extends OrchestrationV2AppThread>(
+  thread: Thread,
+  pin: OrchestrationV2ThreadFilePin,
+): Thread {
+  const next = { ...thread.pinnedFiles };
+  if (pin.action === "unpin") delete next[pin.path];
+  else if (pin.action === "reorder") {
+    const current = next[pin.path];
+    if (current !== undefined && pin.orderKey !== undefined) {
+      next[pin.path] = { ...current, orderKey: pin.orderKey };
+    }
+  } else next[pin.path] = { pinnedAt: pin.at, orderKey: pin.orderKey ?? "n" };
+  return { ...thread, pinnedFiles: next };
 }
 
 /** A thread another agent drives: a local subagent or a task delegated from a linked environment. */
@@ -2518,6 +2598,16 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread.review-recorded"),
+    payload: OrchestrationV2ThreadReview,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
+    type: Schema.Literal("thread.file-pin-recorded"),
+    payload: OrchestrationV2ThreadFilePin,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("run.created"),
     payload: OrchestrationV2Run,
   }),
@@ -3089,6 +3179,13 @@ export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtcFromString).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  reviewedFiles: Schema.optional(Schema.Record(Schema.String, Schema.DateTimeUtcFromString)),
+  pinnedFiles: Schema.optional(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({ pinnedAt: Schema.DateTimeUtcFromString, orderKey: Schema.String }),
+    ),
+  ),
   titleRegeneration: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -3112,6 +3209,19 @@ export type OrchestrationV2AppThreadJson = typeof OrchestrationV2AppThreadJson.T
 export const OrchestrationV2ThreadVisitJson = Schema.Struct({
   lastVisitedAt: OrchestrationV2AppThreadJson.fields.lastVisitedAt,
   opens: OrchestrationV2AppThreadJson.fields.opens,
+});
+
+export const OrchestrationV2ThreadReviewJson = Schema.Struct({
+  action: Schema.Literals(["review", "unreview"]),
+  paths: Schema.Array(Schema.String).check(Schema.isMinLength(1)),
+  at: Schema.DateTimeUtcFromString,
+});
+
+export const OrchestrationV2ThreadFilePinJson = Schema.Struct({
+  action: Schema.Literals(["pin", "unpin", "reorder"]),
+  path: Schema.String,
+  at: Schema.DateTimeUtcFromString,
+  orderKey: Schema.optional(Schema.String),
 });
 
 export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => ({
@@ -3396,6 +3506,16 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("thread.visit-recorded"),
     payload: OrchestrationV2ThreadVisitJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread.review-recorded"),
+    payload: OrchestrationV2ThreadReviewJson,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2JsonEventBaseFields,
+    type: Schema.Literal("thread.file-pin-recorded"),
+    payload: OrchestrationV2ThreadFilePinJson,
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
@@ -3696,6 +3816,41 @@ export const OrchestrationV2Command = Schema.Union([
     // Older servers ignore both fields and only move the read watermark.
     opened: Schema.optional(Schema.Boolean),
     searchQuery: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
+  }),
+  Schema.Struct({
+    // The server stamps the review time, so devices with skewed clocks agree.
+    type: Schema.Literal("thread.review-files"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    paths: Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096))).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(MAX_REVIEWED_FILES_PER_THREAD),
+    ),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.unreview-file"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.pin-file"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.unpin-file"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.reorder-pinned-file"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
+    orderKey: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.mark-unread"),

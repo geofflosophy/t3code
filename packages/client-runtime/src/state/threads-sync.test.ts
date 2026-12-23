@@ -13,6 +13,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadDetailSnapshot,
   type OrchestrationV2ThreadProjection,
@@ -2289,6 +2290,97 @@ describe("EnvironmentThreads", () => {
         const read = yield* open(10, DateTime.add(v2Now, { seconds: 1 }));
         expect(yield* Ref.get(read)).toMatchObject([{ snapshotSequence: 10 }]);
       }),
+  );
+
+  it.effect("applies review deltas from the stream without touching the transcript", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      yield* Queue.offer(harness.inputs, snapshot(BASE_PROJECTION));
+      yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+      const reviewEvent = (
+        sequence: number,
+        payload: Extract<
+          OrchestrationV2DomainEvent,
+          { readonly type: "thread.review-recorded" }
+        >["payload"],
+      ) =>
+        ({
+          kind: "event",
+          sequence,
+          event: {
+            id: EventId.make(`review-${sequence}`),
+            type: "thread.review-recorded",
+            threadId: THREAD_ID,
+            occurredAt: v2Now,
+            payload,
+          },
+        }) as const;
+      yield* Queue.offer(
+        harness.inputs,
+        reviewEvent(8, { action: "review", paths: ["/out/a.mp4", "/out/b.mp4"], at: v2Now }),
+      );
+      const reviewed = yield* awaitThreadState(harness.observed, (value) => value.sequence === 8);
+      const thread = Option.getOrThrow(reviewed.data).thread;
+      expect(thread.reviewedFiles).toEqual({ "/out/a.mp4": v2Now, "/out/b.mp4": v2Now });
+      expect(thread.title).toBe(BASE_PROJECTION.thread.title);
+
+      yield* Queue.offer(
+        harness.inputs,
+        reviewEvent(9, { action: "unreview", paths: ["/out/a.mp4"], at: v2Now }),
+      );
+      const unreviewed = yield* awaitThreadState(harness.observed, (value) => value.sequence === 9);
+      expect(Option.getOrThrow(unreviewed.data).thread.reviewedFiles).toEqual({
+        "/out/b.mp4": v2Now,
+      });
+    }),
+  );
+
+  it.effect("applies file pin deltas from the stream without touching the transcript", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      yield* Queue.offer(harness.inputs, snapshot(BASE_PROJECTION));
+      yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+      const pinEvent = (
+        sequence: number,
+        payload: Extract<
+          OrchestrationV2DomainEvent,
+          { readonly type: "thread.file-pin-recorded" }
+        >["payload"],
+      ) =>
+        ({
+          kind: "event",
+          sequence,
+          event: {
+            id: EventId.make(`pin-${sequence}`),
+            type: "thread.file-pin-recorded",
+            threadId: THREAD_ID,
+            occurredAt: v2Now,
+            payload,
+          },
+        }) as const;
+      yield* Queue.offer(
+        harness.inputs,
+        pinEvent(8, { action: "pin", path: "/out/a.md", at: v2Now, orderKey: "m" }),
+      );
+      const pinned = yield* awaitThreadState(harness.observed, (value) => value.sequence === 8);
+      const thread = Option.getOrThrow(pinned.data).thread;
+      expect(thread.pinnedFiles).toEqual({ "/out/a.md": { pinnedAt: v2Now, orderKey: "m" } });
+      expect(thread.title).toBe(BASE_PROJECTION.thread.title);
+
+      yield* Queue.offer(
+        harness.inputs,
+        pinEvent(9, { action: "reorder", path: "/out/a.md", at: v2Now, orderKey: "c" }),
+      );
+      const moved = yield* awaitThreadState(harness.observed, (value) => value.sequence === 9);
+      expect(Option.getOrThrow(moved.data).thread.pinnedFiles?.["/out/a.md"]?.orderKey).toBe("c");
+
+      yield* Queue.offer(
+        harness.inputs,
+        pinEvent(10, { action: "unpin", path: "/out/a.md", at: v2Now }),
+      );
+      const unpinned = yield* awaitThreadState(harness.observed, (value) => value.sequence === 10);
+      expect(Option.getOrThrow(unpinned.data).thread.pinnedFiles).toEqual({});
+    }),
   );
 
   it.effect("rewrites an open thread's cache at most every two minutes", () =>

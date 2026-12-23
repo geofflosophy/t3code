@@ -71,6 +71,8 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   type OrchestrationV2GetThreadChangedFilesResult,
+  type OrchestrationV2ThreadReview,
+  MAX_PINNED_FILES_PER_THREAD,
   latestProviderTurnForAttempt,
   liveQuestionRequestIds,
   orchestratorMcpQuestionBlocksSend,
@@ -100,6 +102,7 @@ import {
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { threadToolOverridesEqual } from "@t3tools/shared/agentTools";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 import { countProjectMonogramGraphemes } from "@t3tools/shared/projectMonogram";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { modelSwitchSince } from "./modelSwitch.ts";
@@ -783,6 +786,11 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.group.set":
     case "thread.tool-overrides.set":
     case "thread.visit":
+    case "thread.review-files":
+    case "thread.unreview-file":
+    case "thread.pin-file":
+    case "thread.unpin-file":
+    case "thread.reorder-pinned-file":
     case "thread.mark-unread":
     case "thread.metadata.update":
     case "thread.pull-request.link":
@@ -4799,6 +4807,117 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: {
         lastVisitedAt: movesForward ? visitedAt.value : thread.lastVisitedAt,
         ...(opens ? { opens } : {}),
+      },
+    });
+  });
+
+  const dispatchThreadReview = Effect.fn("orchestrationV2.dispatch.threadReview")(function* (
+    command: Extract<
+      OrchestrationV2Command,
+      { readonly type: "thread.review-files" | "thread.unreview-file" }
+    >,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const thread = yield* projectionStore
+      .getThread(command.threadId)
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+        ),
+      );
+    if (thread.deletedAt !== null) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Thread ${command.threadId} is deleted.`,
+      });
+    }
+    const occurredAt = yield* DateTime.now;
+    // The event carries this change alone, never the map, so a review stays small however many
+    // files the thread keeps. A review always stamps its paths again: a delegated task's file
+    // changes touch only its child thread, so no activity here marks a path as due.
+    let payload: OrchestrationV2ThreadReview;
+    if (command.type === "thread.unreview-file") {
+      if (!(command.path in (thread.reviewedFiles ?? {}))) return;
+      payload = { action: "unreview", paths: [command.path], at: occurredAt };
+    } else {
+      payload = { action: "review", paths: [...new Set(command.paths)], at: occurredAt };
+    }
+    // Like a visit, a review changes only its own map: no transcript load, no updatedAt bump.
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.review-recorded",
+      threadId: command.threadId,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt,
+      payload,
+    });
+  });
+
+  const dispatchThreadFilePin = Effect.fn("orchestrationV2.dispatch.threadFilePin")(function* (
+    command: Extract<
+      OrchestrationV2Command,
+      {
+        readonly type: "thread.pin-file" | "thread.unpin-file" | "thread.reorder-pinned-file";
+      }
+    >,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const thread = yield* projectionStore
+      .getThread(command.threadId)
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+        ),
+      );
+    if (thread.deletedAt !== null) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Thread ${command.threadId} is deleted.`,
+      });
+    }
+    const pinned = thread.pinnedFiles ?? {};
+    const isPinned = command.path in pinned;
+    let orderKey: string | undefined;
+    if (command.type === "thread.reorder-pinned-file") {
+      if (pinned[command.path]?.orderKey === undefined) return;
+      if (pinned[command.path]?.orderKey === command.orderKey) return;
+      orderKey = command.orderKey;
+    } else if (command.type === "thread.pin-file") {
+      if (isPinned) return;
+      if (Object.keys(pinned).length >= MAX_PINNED_FILES_PER_THREAD) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `A thread keeps at most ${MAX_PINNED_FILES_PER_THREAD} pinned files. Unpin one first.`,
+        });
+      }
+      // A new pin lands on top of the pinned run, as a thread's does.
+      orderKey = topOfPinnedRunOrderKey(Object.values(pinned).map((file) => file.orderKey)) ?? "n";
+    } else if (!isPinned) return;
+    const occurredAt = yield* DateTime.now;
+    // Like a review, a pin changes only its own map: no transcript load, no updatedAt bump.
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.file-pin-recorded",
+      threadId: command.threadId,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt,
+      payload: {
+        action:
+          command.type === "thread.pin-file"
+            ? "pin"
+            : command.type === "thread.unpin-file"
+              ? "unpin"
+              : "reorder",
+        path: command.path,
+        at: occurredAt,
+        ...(orderKey === undefined ? {} : { orderKey }),
       },
     });
   });
@@ -18171,6 +18290,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.visit":
         yield* dispatchThreadVisit(command, events);
         break;
+      case "thread.review-files":
+      case "thread.unreview-file":
+        yield* dispatchThreadReview(command, events);
+        break;
+      case "thread.pin-file":
+      case "thread.unpin-file":
+      case "thread.reorder-pinned-file":
+        yield* dispatchThreadFilePin(command, events);
+        break;
       case "thread.auto-settle": {
         // Recheck live state; changes and explicit overrides take precedence over the sweep snapshot.
         const thread = yield* projectionStore
@@ -18900,6 +19028,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.background-work.settle" ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||
+          // Unreviewing a file that was never reviewed changes nothing.
+          command.type === "thread.unreview-file" ||
+          // Pinning a pinned file, or unpinning one that is not, changes nothing.
+          command.type === "thread.unpin-file" ||
+          command.type === "thread.pin-file" ||
+          command.type === "thread.reorder-pinned-file" ||
           // A read can answer a watch again before a push's reopen lands; nothing is left to clear.
           command.type === "thread.pull-request-watch.checks-reopen" ||
           command.type === "thread.interrupt.unresponsive" ||

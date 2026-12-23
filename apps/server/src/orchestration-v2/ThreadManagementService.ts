@@ -136,6 +136,11 @@ function existingThreadIdsForCommand(
     // v1 transcript hydrated first. Visits fire on every thread-activity bump
     // while a thread is open, so keeping them off the import path matters.
     case "thread.visit":
+    case "thread.review-files":
+    case "thread.unreview-file":
+    case "thread.pin-file":
+    case "thread.unpin-file":
+    case "thread.reorder-pinned-file":
     case "thread.mark-unread":
       return [];
     case "thread.fork":

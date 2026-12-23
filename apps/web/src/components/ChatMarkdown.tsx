@@ -7,9 +7,6 @@ import {
   isMarkdownFileLinkLabel,
   isWindowsDrivePathHref,
   shouldRenderMarkdownImageAsFileLink,
-  extractInlineCodeSpans,
-  encodeMarkdownLinkBoundaryWhitespace,
-  extractMarkdownLinkHrefs,
   inlineCodeFilePathCandidate,
   parseMarkdownSandboxFileLink,
   markdownImageSizeKey,
@@ -100,10 +97,8 @@ import { AssistantCitationEmbed } from "./chat/AssistantCitationChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { artifactTemplateFromHastProperties } from "@t3tools/shared/codexArtifactTemplates";
-import {
-  decodeMarkdownLinkEscapes,
-  renderCodexInlineDirectivesAsMarkdown,
-} from "../markdown/markdownText";
+import { useThreadReviewActions } from "../hooks/useThreadReviewActions";
+import { blockFileLinkSources, type BlockFileLinkSources } from "../markdown-file-link-sources";
 import { renderSkillInlineMarkdownChildren } from "./chat/SkillInlineText";
 import {
   resolveMarkdownMediaPreview,
@@ -528,28 +523,6 @@ const markdownServerConfigFieldsAtom = Atom.family((environmentId: EnvironmentId
   }).pipe(Atom.withLabel("markdown-server-config-fields")),
 );
 
-interface BlockFileLinkSources {
-  readonly hrefs: ReadonlyArray<string>;
-  readonly spans: ReadonlyArray<string>;
-}
-
-function blockFileLinkSources(
-  text: string,
-  cwd: string | undefined,
-  imageBaseDir: string | undefined,
-  homeDirectory: string | undefined,
-): BlockFileLinkSources {
-  const hrefs = extractMarkdownLinkHrefs(renderCodexInlineDirectivesAsMarkdown(text))
-    .filter((href) => !parseComposerContextHref(href))
-    .map((href) => encodeMarkdownLinkBoundaryWhitespace(decodeMarkdownLinkEscapes(href), false))
-    .map(normalizeMarkdownLinkHrefKey)
-    .filter((href) => resolveMarkdownFileLinkMeta(href, cwd, imageBaseDir ?? cwd, homeDirectory));
-  const spans = extractInlineCodeSpans(text).filter((span) =>
-    resolveInlineCodeFileLinkMeta(span, cwd, imageBaseDir ?? cwd, homeDirectory),
-  );
-  return { hrefs, spans };
-}
-
 // Links and code spans never cross blocks: a streamed reply rescans only its open last block.
 const MAX_CACHED_BLOCK_CHARS = 2_000_000;
 const finishedBlockFileLinkSources = new Map<string, BlockFileLinkSources>();
@@ -851,6 +824,7 @@ function useChatMarkdownState(
   const openIssueLink = useOpenIssueLink(threadRef, pullRequestPanelRef);
   const openDeferredMarkdownLink = useOpenLink(threadRef);
   const openInSystemBrowser = useOpenInSystemBrowser(environmentId);
+  const threadReviews = useThreadReviewActions();
   const openExternalLink = (href: string) =>
     openInSystemBrowser(href).catch((cause: unknown) => {
       reportMarkdownActionFailure({ operation: "open-link-external", target: href }, cause);
@@ -1036,8 +1010,17 @@ function useChatMarkdownState(
       )?.workspaceRoot
     );
   };
+  // Opening a linked file, in the panel or as media, counts as reviewing it.
+  const markLinkedFileReviewed = (fileLinkMeta: MarkdownFileLinkMeta) => {
+    if (!threadRef) return;
+    threadReviews.markOpenedFileReviewed(
+      threadRef,
+      cwd ? resolveWorkspaceFilePath(fileLinkMeta.filePath, cwd) : fileLinkMeta.filePath,
+    );
+  };
   const openFileInPanel = (fileLinkMeta: MarkdownFileLinkMeta, panelPath: string) => {
     if (!threadRef) return;
+    markLinkedFileReviewed(fileLinkMeta);
     // The panel reads relative paths from the thread's folder. A pull request body's `cwd` is the
     // checkout of its repository, which can be another folder.
     const panelRoot = threadPanelRoot(threadRef);
@@ -1192,7 +1175,10 @@ function useChatMarkdownState(
         resolveOpenInDiff={() => resolveOpenInDiff(fileLinkMeta)}
         onOpenMedia={
           threadRef && canPreviewMedia
-            ? () => openMarkdownMedia(mediaPath, async () => (await resolveHostPath()).absolutePath)
+            ? () => {
+                markLinkedFileReviewed(fileLinkMeta);
+                openMarkdownMedia(mediaPath, async () => (await resolveHostPath()).absolutePath);
+              }
             : undefined
         }
         openInEditorMenuLabel={canOpenApp ? gt`Open app` : preferredEditorMenuLabel}

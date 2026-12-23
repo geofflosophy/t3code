@@ -1,5 +1,7 @@
 import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
 import {
+  applyOrchestrationV2ThreadFilePin,
+  applyOrchestrationV2ThreadReview,
   applyOrchestrationV2ThreadVisit,
   isQueuedProviderThreadPlaceholder,
 } from "@t3tools/contracts";
@@ -378,6 +380,16 @@ export function applyOrchestrationV2ProjectionEvent(
       return {
         ...projection,
         thread: applyOrchestrationV2ThreadVisit(projection.thread, event.payload),
+      };
+    case "thread.review-recorded":
+      return {
+        ...projection,
+        thread: applyOrchestrationV2ThreadReview(projection.thread, event.payload),
+      };
+    case "thread.file-pin-recorded":
+      return {
+        ...projection,
+        thread: applyOrchestrationV2ThreadFilePin(projection.thread, event.payload),
       };
     case "run.created":
     case "run.updated": {

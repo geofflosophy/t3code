@@ -158,6 +158,11 @@ function commandThreadIds(command: OrchestrationV2Command): ReadonlyArray<Thread
     case "thread.group.set":
     case "thread.tool-overrides.set":
     case "thread.visit":
+    case "thread.review-files":
+    case "thread.unreview-file":
+    case "thread.pin-file":
+    case "thread.unpin-file":
+    case "thread.reorder-pinned-file":
     case "thread.mark-unread":
     case "thread.metadata.update":
     case "thread.pull-request.link":

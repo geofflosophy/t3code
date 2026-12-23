@@ -689,6 +689,198 @@ it.effect("mark unread leaves a future snooze untouched", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("records reviewed files as deltas, stamps repeats again and keeps the newest 500", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:review-files");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-review-files"),
+      threadId,
+      projectId: ProjectId.make("project:review-files"),
+      title: "Review files",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    assert.isUndefined((yield* projections.getThread(threadId)).reviewedFiles);
+
+    const reviewed = yield* orchestrator.dispatch({
+      type: "thread.review-files",
+      commandId: CommandId.make("review-a"),
+      threadId,
+      paths: ["/out/a.mp4", "/out/b.mp4"],
+    });
+    // The event is the change alone, stamped by the server, never the whole map.
+    assert.lengthOf(reviewed.storedEvents, 1);
+    assert.deepEqual(
+      { ...reviewed.storedEvents[0]?.event.payload },
+      { action: "review", paths: ["/out/a.mp4", "/out/b.mp4"], at: yield* DateTime.now },
+    );
+    const stamped = (yield* projections.getThread(threadId)).reviewedFiles;
+    assert.deepEqual(Object.keys(stamped ?? {}), ["/out/a.mp4", "/out/b.mp4"]);
+    assert.deepEqual(stamped?.["/out/a.mp4"], yield* DateTime.now);
+
+    // A repeat review stamps again with no other activity: a delegated task's file changes touch
+    // only its child thread, so this thread's own time never moves.
+    yield* TestClock.adjust("1 second");
+    const again = yield* orchestrator.dispatch({
+      type: "thread.review-files",
+      commandId: CommandId.make("review-a-again"),
+      threadId,
+      paths: ["/out/a.mp4", "/out/a.mp4"],
+    });
+    assert.lengthOf(again.storedEvents, 1);
+    assert.deepInclude(again.storedEvents[0]?.event.payload, {
+      action: "review",
+      paths: ["/out/a.mp4"],
+    });
+    assert.deepEqual(
+      (yield* projections.getThread(threadId)).reviewedFiles?.["/out/a.mp4"],
+      yield* DateTime.now,
+    );
+
+    const absent = yield* orchestrator.dispatch({
+      type: "thread.unreview-file",
+      commandId: CommandId.make("unreview-absent"),
+      threadId,
+      path: "/out/never.mp4",
+    });
+    assert.lengthOf(absent.storedEvents, 0);
+
+    const unreviewed = yield* orchestrator.dispatch({
+      type: "thread.unreview-file",
+      commandId: CommandId.make("unreview-a"),
+      threadId,
+      path: "/out/a.mp4",
+    });
+    assert.lengthOf(unreviewed.storedEvents, 1);
+    assert.deepInclude(unreviewed.storedEvents[0]?.event.payload, {
+      action: "unreview",
+      paths: ["/out/a.mp4"],
+    });
+    assert.deepEqual(Object.keys((yield* projections.getThread(threadId)).reviewedFiles ?? {}), [
+      "/out/b.mp4",
+    ]);
+
+    const batch = (from: number) =>
+      Array.from({ length: 300 }, (_, index) => `/out/f-${from + index}.mp4`);
+    yield* TestClock.adjust("1 second");
+    yield* orchestrator.dispatch({
+      type: "thread.review-files",
+      commandId: CommandId.make("review-first-batch"),
+      threadId,
+      paths: batch(0),
+    });
+    yield* TestClock.adjust("1 second");
+    yield* orchestrator.dispatch({
+      type: "thread.review-files",
+      commandId: CommandId.make("review-second-batch"),
+      threadId,
+      paths: batch(300),
+    });
+    const capped = Object.keys((yield* projections.getThread(threadId)).reviewedFiles ?? {});
+    assert.lengthOf(capped, 500);
+    // The oldest marks go first: the earlier file and 100 of the first batch.
+    assert.notInclude(capped, "/out/b.mp4");
+    assert.notInclude(capped, "/out/f-99.mp4");
+    assert.include(capped, "/out/f-100.mp4");
+    assert.include(capped, "/out/f-599.mp4");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("pins files on top, records repeats as nothing, reorders, unpins and caps at 50", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:pin-files");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-pin-files"),
+      threadId,
+      projectId: ProjectId.make("project:pin-files"),
+      title: "Pin files",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const pin = (id: string, path: string) =>
+      orchestrator.dispatch({
+        type: "thread.pin-file",
+        commandId: CommandId.make(id),
+        threadId,
+        path,
+      });
+    const pinned = () =>
+      projections.getThread(threadId).pipe(Effect.map((thread) => thread.pinnedFiles ?? {}));
+
+    const first = yield* pin("pin-a", "/out/a.md");
+    assert.lengthOf(first.storedEvents, 1);
+    assert.deepInclude(first.storedEvents[0]?.event.payload, { action: "pin", path: "/out/a.md" });
+    yield* pin("pin-b", "/out/b.md");
+    // The newer pin sorts first.
+    const byKey = (map: Record<string, { orderKey: string }>) =>
+      Object.entries(map)
+        .toSorted(([, a], [, b]) => (a.orderKey < b.orderKey ? -1 : 1))
+        .map(([path]) => path);
+    assert.deepEqual(byKey(yield* pinned()), ["/out/b.md", "/out/a.md"]);
+
+    assert.lengthOf((yield* pin("pin-a-again", "/out/a.md")).storedEvents, 0);
+
+    const keys = yield* pinned();
+    const reorder = (id: string, path: string, orderKey: string) =>
+      orchestrator.dispatch({
+        type: "thread.reorder-pinned-file",
+        commandId: CommandId.make(id),
+        threadId,
+        path,
+        orderKey,
+      });
+    assert.lengthOf(
+      (yield* reorder("same-key", "/out/a.md", keys["/out/a.md"]!.orderKey)).storedEvents,
+      0,
+    );
+    assert.lengthOf((yield* reorder("absent", "/out/none.md", "n")).storedEvents, 0);
+    const moved = yield* reorder("move-a", "/out/a.md", "0n");
+    assert.lengthOf(moved.storedEvents, 1);
+    assert.deepEqual(byKey(yield* pinned()), ["/out/a.md", "/out/b.md"]);
+
+    assert.lengthOf(
+      (yield* orchestrator.dispatch({
+        type: "thread.unpin-file",
+        commandId: CommandId.make("unpin-never"),
+        threadId,
+        path: "/out/never.md",
+      })).storedEvents,
+      0,
+    );
+    const unpinned = yield* orchestrator.dispatch({
+      type: "thread.unpin-file",
+      commandId: CommandId.make("unpin-a"),
+      threadId,
+      path: "/out/a.md",
+    });
+    assert.lengthOf(unpinned.storedEvents, 1);
+    assert.deepEqual(Object.keys(yield* pinned()), ["/out/b.md"]);
+
+    for (let index = 0; index < 49; index += 1)
+      yield* pin(`pin-fill-${index}`, `/out/f-${index}.md`);
+    assert.lengthOf(Object.keys(yield* pinned()), 50);
+    const rejected = yield* pin("pin-over", "/out/over.md").pipe(Effect.flip);
+    assert.include(JSON.stringify(rejected), "at most 50 pinned files");
+    assert.notProperty(yield* pinned(), "/out/over.md");
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect(
   "dispatches metadata, queue resume and request controls without hydrating unrelated history",
   () =>

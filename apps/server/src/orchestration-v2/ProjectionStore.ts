@@ -3,6 +3,8 @@ import {
   isIntermediateCheckpointBaseline,
   isOrchestrationV2WorkActive,
   findProviderHandoffAtRewindBoundary,
+  applyOrchestrationV2ThreadFilePin,
+  applyOrchestrationV2ThreadReview,
   applyOrchestrationV2ThreadVisit,
   pendingGuestMessageCount,
   ProviderRequestKind,
@@ -1423,6 +1425,16 @@ export function applyToProjection(
       return {
         ...projection,
         thread: applyOrchestrationV2ThreadVisit(projection.thread, event.payload),
+      };
+    case "thread.review-recorded":
+      return {
+        ...projection,
+        thread: applyOrchestrationV2ThreadReview(projection.thread, event.payload),
+      };
+    case "thread.file-pin-recorded":
+      return {
+        ...projection,
+        thread: applyOrchestrationV2ThreadFilePin(projection.thread, event.payload),
       };
     case "run.created":
     case "run.updated":
@@ -3017,6 +3029,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               );
               break;
             }
+            case "thread.review-recorded": {
+              if (writes.length > 0) yield* sql.batch(writes.splice(0));
+              const thread = yield* getThread(event.threadId);
+              yield* apply(
+                {
+                  ...event,
+                  type: "thread.visited",
+                  payload: applyOrchestrationV2ThreadReview(thread, event.payload),
+                },
+                writes,
+              );
+              break;
+            }
+            case "thread.file-pin-recorded": {
+              if (writes.length > 0) yield* sql.batch(writes.splice(0));
+              const thread = yield* getThread(event.threadId);
+              yield* apply(
+                {
+                  ...event,
+                  type: "thread.visited",
+                  payload: applyOrchestrationV2ThreadFilePin(thread, event.payload),
+                },
+                writes,
+              );
+              break;
+            }
             case "thread.created":
             case "thread.archived":
             case "thread.unarchived":
@@ -4006,6 +4044,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             event.type !== "thread.tool-overrides-updated" &&
             event.type !== "thread.visited" &&
             event.type !== "thread.visit-recorded" &&
+            event.type !== "thread.review-recorded" &&
+            event.type !== "thread.file-pin-recorded" &&
             event.type !== "thread.marked-unread" &&
             event.type !== "thread.metadata-updated" &&
             event.type !== "thread.pull-request-synced" &&

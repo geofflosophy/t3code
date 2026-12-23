@@ -156,6 +156,18 @@ export interface VisitThreadInput extends ThreadCommandInput {
 
 export type MarkThreadUnreadInput = ThreadCommandInput;
 
+export interface ReviewThreadFilesInput extends ThreadCommandInput {
+  readonly paths: ReadonlyArray<string>;
+}
+
+export interface UnreviewThreadFileInput extends ThreadCommandInput {
+  readonly path: string;
+}
+
+export interface PinThreadFileInput extends ThreadCommandInput {
+  readonly path: string;
+}
+
 export interface UpdateThreadMetadataInput extends ThreadCommandInput {
   readonly limitRecovery?: import("@t3tools/contracts").OrchestrationV2LimitRecoveryUpdate | null;
   readonly title?: string;
@@ -778,6 +790,62 @@ export const visitThread = Effect.fn("EnvironmentCommands.visitThread")(function
     ...(input.searchQuery ? { searchQuery: input.searchQuery } : {}),
   });
 });
+
+export const reviewThreadFiles = Effect.fn("EnvironmentCommands.reviewThreadFiles")(function* (
+  input: ReviewThreadFilesInput,
+) {
+  return yield* dispatch({
+    type: "thread.review-files",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    paths: input.paths,
+  });
+});
+
+export const unreviewThreadFile = Effect.fn("EnvironmentCommands.unreviewThreadFile")(function* (
+  input: UnreviewThreadFileInput,
+) {
+  return yield* dispatch({
+    type: "thread.unreview-file",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    path: input.path,
+  });
+});
+
+export const pinThreadFile = Effect.fn("EnvironmentCommands.pinThreadFile")(function* (
+  input: PinThreadFileInput,
+) {
+  return yield* dispatch({
+    type: "thread.pin-file",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    path: input.path,
+  });
+});
+
+export const unpinThreadFile = Effect.fn("EnvironmentCommands.unpinThreadFile")(function* (
+  input: PinThreadFileInput,
+) {
+  return yield* dispatch({
+    type: "thread.unpin-file",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    path: input.path,
+  });
+});
+
+export const reorderPinnedThreadFile = Effect.fn("EnvironmentCommands.reorderPinnedThreadFile")(
+  function* (input: PinThreadFileInput & { readonly orderKey: string }) {
+    return yield* dispatch({
+      type: "thread.reorder-pinned-file",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      path: input.path,
+      orderKey: input.orderKey,
+    });
+  },
+);
 
 export const markThreadUnread = Effect.fn("EnvironmentCommands.markThreadUnread")(function* (
   input: MarkThreadUnreadInput,
