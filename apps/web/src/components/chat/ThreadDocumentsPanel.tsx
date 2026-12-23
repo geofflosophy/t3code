@@ -1,3 +1,5 @@
+import { Toggle } from "@base-ui/react/toggle";
+import { ToggleGroup } from "@base-ui/react/toggle-group";
 import { DndContext, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-kit/modifiers";
 import { SortableContext, arrayMove, useSortable } from "@dnd-kit/sortable";
@@ -48,7 +50,6 @@ import {
 } from "../ui/anchoredCopyToast";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { Input } from "../ui/input";
-import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
@@ -172,6 +173,11 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
   // Pinned files that wait for review count for Mark all reviewed, not for the Needs review list.
   const pinnedToReview = pinnedItems.filter((item) => !item.reviewed);
   const waitingCount = pending.length + pinnedToReview.length;
+  // A filter can hide files that wait, and then "nothing waiting" would not be true.
+  const nothingWaiting =
+    visible.length > 0 &&
+    waitingCount === 0 &&
+    (!filtering || items.every((item) => item.reviewed));
 
   const open = (item: DocumentItem) => {
     const rightPanel = useRightPanelStore.getState();
@@ -341,6 +347,7 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
               <SortableContext items={pinnedItems.map((item) => item.key)}>
                 <ul
                   aria-label={gt`Pinned`}
+                  data-thread-documents-list
                   className="m-0 max-h-[16rem] list-none overflow-y-auto p-0"
                 >
                   {pinnedItems.map(renderRow)}
@@ -348,21 +355,21 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
               </SortableContext>
             </DndContext>
             {/* The sidebar's boundary line between pinned threads and the rest, without its label. */}
-            <div aria-hidden className="mx-2.5 my-1 h-px bg-sidebar-foreground/25" />
+            {pending.length > 0 || reviewed.length > 0 || nothingWaiting ? (
+              <div aria-hidden className="mx-2.5 my-1 h-px bg-sidebar-foreground/25" />
+            ) : null}
           </>
         ) : null}
         {visible.length === 0 ? (
           <p className="px-2.5 py-1.5 text-2xs text-muted-foreground">
             <T>No files match.</T>
           </p>
-        ) : waitingCount === 0 ? (
-          // A filter can hide files that wait, and then there is nothing true to say here.
-          !filtering || items.every((item) => item.reviewed) ? (
-            <p className="px-2.5 py-1.5 text-2xs text-muted-foreground">
-              <T>Nothing waiting for review.</T>
-            </p>
-          ) : null
-        ) : (
+        ) : nothingWaiting ? (
+          <p className="px-2.5 py-1.5 text-2xs text-muted-foreground">
+            <T>Nothing waiting for review.</T>
+          </p>
+        ) : // Pinned files that wait say so on their own rows, above; an empty list needs no header.
+        pending.length === 0 ? null : (
           <>
             <CollapsibleSectionHeader
               variant="panel"
@@ -380,6 +387,7 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
             {pendingOpen ? (
               <ul
                 aria-label={gt`Needs review`}
+                data-thread-documents-list
                 className="m-0 max-h-[16rem] list-none overflow-y-auto p-0"
               >
                 {pending.map(renderRow)}
@@ -400,6 +408,7 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
             {reviewedOpen ? (
               <ul
                 aria-label={gt`Reviewed`}
+                data-thread-documents-list
                 className="m-0 max-h-[16rem] list-none overflow-y-auto p-0"
               >
                 {reviewed.map(renderRow)}
@@ -412,7 +421,10 @@ function ThreadDocumentsList(props: ThreadDocumentsPanelProps) {
   );
 }
 
-/** Single-select type chips. All is the way back; the pressed chip stays pressed. */
+/**
+ * Single-select type chips in the type of the section's header action, so the row reads as part
+ * of the card. All is the way back; the pressed chip stays pressed.
+ */
 function DocumentCategoryChips(props: {
   readonly category: DocumentCategory | null;
   readonly onChange: (category: DocumentCategory | null) => void;
@@ -431,34 +443,38 @@ function DocumentCategoryChips(props: {
     markdown: gt({ context: "file type filter: Markdown files" })`Markdown`,
     other: gt({ context: "file type filter: every other kind of file" })`Other`,
   };
+  const chips: ReadonlyArray<readonly [DocumentCategory | "all", string]> = [
+    ["all", gt({ context: "file type filter: every file" })`All`],
+    ...DOCUMENT_CATEGORIES.map((entry) => [entry, labels[entry]] as const),
+  ];
+  const selected = props.category ?? "all";
   return (
-    <div className="px-2.5 pb-1">
-      <ToggleGroup
-        aria-label={gt`Filter by type`}
-        variant="default"
-        size="xs"
-        className="w-full flex-wrap"
-        value={[props.category ?? "all"]}
-        onValueChange={(next) => {
-          const value = next[0];
-          if (value === "all") props.onChange(null);
-          else if (DOCUMENT_CATEGORIES.some((entry) => entry === value)) {
-            props.onChange(value as DocumentCategory);
+    <ToggleGroup
+      aria-label={gt`Filter by type`}
+      // The chips' own padding lines their labels up with the rows' text.
+      className="flex flex-wrap px-1.5 pb-1"
+      value={[selected]}
+      onValueChange={(next) => {
+        const value = next[0];
+        if (value === "all") props.onChange(null);
+        else if (DOCUMENT_CATEGORIES.some((entry) => entry === value)) {
+          props.onChange(value as DocumentCategory);
+        }
+      }}
+    >
+      {chips.map(([value, label]) => (
+        <Toggle
+          key={value}
+          value={value}
+          disabled={value !== "all" && value !== selected && !props.available.has(value)}
+          render={
+            <ThreadDetailsControl part="chip" tone={value === selected ? "primary" : "default"} />
           }
-        }}
-      >
-        <Toggle value="all">{gt({ context: "file type filter: every file" })`All`}</Toggle>
-        {DOCUMENT_CATEGORIES.map((entry) => (
-          <Toggle
-            key={entry}
-            value={entry}
-            disabled={!props.available.has(entry) && props.category !== entry}
-          >
-            {labels[entry]}
-          </Toggle>
-        ))}
-      </ToggleGroup>
-    </div>
+        >
+          {label}
+        </Toggle>
+      ))}
+    </ToggleGroup>
   );
 }
 
